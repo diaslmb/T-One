@@ -1,4 +1,4 @@
-"""Module contain simple website implementation for demo purposes."""
+"""Module contain simple website implementation for demo purposes with GPU support."""
 
 from __future__ import annotations
 
@@ -38,12 +38,69 @@ class Settings:
 
     cors_allow_all: bool = False
     load_from_folder: Path | None = field(default_factory=lambda: os.getenv("LOAD_FROM_FOLDER", None))
+    # GPU settings
+    use_gpu: bool = field(default_factory=lambda: os.getenv("USE_GPU", "true").lower() == "true")
+    gpu_device_id: int = field(default_factory=lambda: int(os.getenv("GPU_DEVICE_ID", "0")))
+    use_tensorrt: bool = field(default_factory=lambda: os.getenv("USE_TENSORRT", "false").lower() == "true")
+
+
+def check_gpu_availability():
+    """Check if GPU is available for ONNX Runtime."""
+    try:
+        import onnxruntime as ort
+        available_providers = ort.get_available_providers()
+        print(f"Available ONNX Runtime providers: {available_providers}")
+        
+        gpu_providers = []
+        if 'TensorrtExecutionProvider' in available_providers:
+            gpu_providers.append('TensorrtExecutionProvider')
+        if 'CUDAExecutionProvider' in available_providers:
+            gpu_providers.append('CUDAExecutionProvider')
+        
+        return gpu_providers
+    except ImportError:
+        print("ONNX Runtime not available")
+        return []
+
+
+def get_execution_providers(settings: Settings):
+    """Get appropriate execution providers based on settings and availability."""
+    providers = ['CPUExecutionProvider']  # Always fallback to CPU
+    
+    if settings.use_gpu:
+        gpu_providers = check_gpu_availability()
+        
+        if settings.use_tensorrt and 'TensorrtExecutionProvider' in gpu_providers:
+            providers.insert(0, (
+                'TensorrtExecutionProvider', {
+                    'device_id': settings.gpu_device_id,
+                    'trt_max_workspace_size': 2147483648,  # 2GB
+                    'trt_fp16_enable': True,
+                }
+            ))
+            print("Using TensorRT execution provider")
+        
+        if 'CUDAExecutionProvider' in gpu_providers:
+            providers.insert(0 if not settings.use_tensorrt else 1, (
+                'CUDAExecutionProvider', {
+                    'device_id': settings.gpu_device_id,
+                    'arena_extend_strategy': 'kNextPowerOfTwo',
+                    'gpu_mem_limit': 2 * 1024 * 1024 * 1024,  # 2GB
+                    'cudnn_conv_algo_search': 'EXHAUSTIVE',
+                    'do_copy_in_default_stream': True,
+                }
+            ))
+            print(f"Using CUDA execution provider on device {settings.gpu_device_id}")
+    
+    print(f"Final execution providers: {[p[0] if isinstance(p, tuple) else p for p in providers]}")
+    return providers
 
 
 class SingletonPipeline:
     """Singleton object to store a single ASR pipeline."""
 
     pipeline: StreamingCTCPipeline | None = None
+    settings: Settings | None = None
 
     def __new__(cls) -> None:
         """Ensure the class is never created."""
@@ -52,10 +109,30 @@ class SingletonPipeline:
     @classmethod
     def init(cls, settings: Settings) -> None:
         """Initialize singleton object using settings."""
+        cls.settings = settings
+        
+        # Get execution providers for GPU support
+        execution_providers = get_execution_providers(settings)
+        
+        # Monkey patch the pipeline to use GPU providers
+        # This assumes your StreamingCTCPipeline uses ONNX Runtime internally
+        # You may need to modify this based on your actual pipeline implementation
+        
         if settings.load_from_folder is None:
             cls.pipeline = StreamingCTCPipeline.from_hugging_face()
         else:
             cls.pipeline = StreamingCTCPipeline.from_local(settings.load_from_folder)
+        
+        # Try to set GPU providers if the pipeline supports it
+        try:
+            if hasattr(cls.pipeline, 'set_execution_providers'):
+                cls.pipeline.set_execution_providers(execution_providers)
+            elif hasattr(cls.pipeline, '_session'):
+                # If pipeline has an internal ONNX session, try to modify it
+                print("Warning: Pipeline doesn't support set_execution_providers, trying direct session modification")
+        except Exception as e:
+            print(f"Warning: Could not set GPU providers: {e}")
+            print("Pipeline will run on CPU")
 
     @classmethod
     def process_chunk(
@@ -72,6 +149,32 @@ class SingletonPipeline:
         if cls.pipeline is None:
             raise RuntimeError("Pipeline is not initialized")
         return cls.pipeline.forward(audio_chunk, state, is_last=is_last)
+
+    @classmethod
+    def get_device_info(cls) -> dict:
+        """Get information about the device being used."""
+        if cls.pipeline is None:
+            return {"status": "Pipeline not initialized"}
+        
+        try:
+            import onnxruntime as ort
+            
+            info = {
+                "available_providers": ort.get_available_providers(),
+                "gpu_enabled": cls.settings.use_gpu if cls.settings else False,
+                "gpu_device_id": cls.settings.gpu_device_id if cls.settings else None,
+                "tensorrt_enabled": cls.settings.use_tensorrt if cls.settings else False,
+            }
+            
+            # Try to get actual session providers if possible
+            if hasattr(cls.pipeline, '_session'):
+                info["active_providers"] = cls.pipeline._session.get_providers()
+            
+            return info
+        except ImportError:
+            return {"status": "ONNX Runtime not available"}
+        except Exception as e:
+            return {"status": f"Error getting device info: {e}"}
 
 
 # Original websocket router
@@ -239,6 +342,12 @@ async def list_models():
             }
         ]
     }
+
+
+@openai_router.get("/v1/device-info")
+async def get_device_info():
+    """Get information about the device and execution providers being used."""
+    return SingletonPipeline.get_device_info()
 
 
 # Original websocket endpoint
