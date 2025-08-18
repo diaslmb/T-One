@@ -10,6 +10,8 @@ install-gpu:
 	poetry install -E demo
 	# Install PyTorch with CUDA (adjust version as needed)
 	poetry run pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118
+	# Install transformers for GPU model loading
+	poetry run pip install transformers accelerate
 
 .PHONY: install-cpu
 install-cpu:
