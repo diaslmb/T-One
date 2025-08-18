@@ -100,7 +100,11 @@ class OpenAICompatibleResponse(BaseModel):
     
     text: str
     files: list = []
-    json: list[Dict[str, TranscriptionResult]]
+    json_data: list[Dict[str, TranscriptionResult]]
+    
+    class Config:
+        # Allow using 'json' as field name in serialization
+        fields = {'json_data': 'json'}
 
 
 # OpenAI API compatible router
@@ -203,7 +207,7 @@ async def create_transcription(
             response = OpenAICompatibleResponse(
                 text=transcribed_text,
                 files=[],
-                json=[{"result": result.dict()}]
+                json_data=[{"result": result.dict()}]
             )
             
             return response
