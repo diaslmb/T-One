@@ -1,4 +1,4 @@
-"""GPU-enabled website module for T-one ASR with proper fallback support."""
+"""Updated website module for T-one ASR with proper GPU ONNX support."""
 
 from __future__ import annotations
 
@@ -14,9 +14,9 @@ from fastapi import APIRouter, FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-# Import the new GPU pipeline
+# Import the fixed GPU pipeline
 try:
-    from tone.pipeline_gpu import create_pipeline, StreamingCTCPipelineGPU
+    from tone.pipeline_gpu_fixed import create_pipeline, StreamingCTCPipelineGPU
     GPU_PIPELINE_AVAILABLE = True
 except ImportError:
     # Fallback to original pipeline
@@ -39,6 +39,15 @@ try:
 except ImportError:
     TORCH_AVAILABLE = False
 
+# Import ONNX Runtime for GPU provider detection
+try:
+    import onnxruntime as ort
+    ONNX_AVAILABLE = True
+    ONNX_GPU_AVAILABLE = "CUDAExecutionProvider" in ort.get_available_providers()
+except ImportError:
+    ONNX_AVAILABLE = False
+    ONNX_GPU_AVAILABLE = False
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
@@ -52,7 +61,7 @@ class Settings:
     """Global website settings."""
 
     cors_allow_all: bool = False
-    load_from_folder: Path | None = field(default_factory=lambda: os.getenv("LOAD_FROM_FOLDER", None))
+    load_from_folder: Path | None = field(default_factory=lambda: Path(os.getenv("LOAD_FROM_FOLDER")) if os.getenv("LOAD_FROM_FOLDER") else None)
     
     # GPU-related settings
     device: str = field(default_factory=lambda: os.getenv("DEVICE", "auto"))
@@ -76,11 +85,21 @@ class SingletonPipeline:
         
         # Log environment
         logger.info("Initializing T-one ASR Pipeline")
+        logger.info(f"ONNX Runtime available: {ONNX_AVAILABLE}")
+        if ONNX_AVAILABLE:
+            available_providers = ort.get_available_providers()
+            logger.info(f"Available ONNX providers: {available_providers}")
+            logger.info(f"ONNX GPU (CUDA) available: {ONNX_GPU_AVAILABLE}")
+        
         if TORCH_AVAILABLE:
+            logger.info(f"PyTorch available: True")
             if torch.cuda.is_available():
                 logger.info(f"CUDA available with {torch.cuda.device_count()} GPU(s)")
                 for i in range(torch.cuda.device_count()):
-                    logger.info(f"GPU {i}: {torch.cuda.get_device_name(i)}")
+                    try:
+                        logger.info(f"GPU {i}: {torch.cuda.get_device_name(i)}")
+                    except:
+                        logger.info(f"GPU {i}: Unable to get name")
             else:
                 logger.info("PyTorch available but no CUDA GPU detected")
         else:
@@ -100,27 +119,18 @@ class SingletonPipeline:
         else:
             decoder_type = DecoderType.BEAM_SEARCH
         
-        # Determine device
-        device = None
-        if settings.device != "auto":
-            device = settings.device
-        elif settings.use_gpu and TORCH_AVAILABLE and torch.cuda.is_available():
-            device = "cuda"
-        else:
-            device = "cpu"
-        
         # Initialize pipeline
         try:
             if GPU_PIPELINE_AVAILABLE and settings.use_gpu:
-                logger.info("Attempting to create GPU-enabled pipeline")
+                logger.info("Attempting to create GPU-enabled ONNX pipeline")
                 cls.pipeline = create_pipeline(
-                    device=device,
+                    device=settings.device,
                     use_gpu=settings.use_gpu,
                     decoder_type=decoder_type,
                     model_name=settings.model_name
                 )
             else:
-                logger.info("Creating CPU-only pipeline")
+                logger.info("Creating standard CPU pipeline")
                 if settings.load_from_folder is None:
                     cls.pipeline = StreamingCTCPipeline.from_hugging_face(
                         decoder_type=decoder_type
@@ -191,6 +201,8 @@ class SingletonPipeline:
             'padding': getattr(cls.pipeline, 'PADDING', 2400),
             'gpu_pipeline_available': GPU_PIPELINE_AVAILABLE,
             'torch_available': TORCH_AVAILABLE,
+            'onnx_available': ONNX_AVAILABLE,
+            'onnx_gpu_available': ONNX_GPU_AVAILABLE,
         })
         
         if TORCH_AVAILABLE:
@@ -251,7 +263,7 @@ async def process_audio_file_streaming(audio_data: npt.NDArray[np.int32]) -> str
         phrases = SingletonPipeline.pipeline.forward_offline(audio_data)
         result_text = " ".join(phrase.text for phrase in phrases)
         
-        # Synchronize GPU operations
+        # Synchronize GPU operations if available
         if TORCH_AVAILABLE and torch.cuda.is_available():
             torch.cuda.synchronize()
         
@@ -344,6 +356,8 @@ async def health_check():
         "system": {
             "gpu_pipeline_available": GPU_PIPELINE_AVAILABLE,
             "torch_available": TORCH_AVAILABLE,
+            "onnx_available": ONNX_AVAILABLE,
+            "onnx_gpu_available": ONNX_GPU_AVAILABLE,
             "cuda_available": torch.cuda.is_available() if TORCH_AVAILABLE else False,
         }
     }
@@ -477,6 +491,9 @@ def get_application() -> FastAPI:
     logger.info("=" * 60)
     logger.info(f"GPU Pipeline Available: {GPU_PIPELINE_AVAILABLE}")
     logger.info(f"PyTorch Available: {TORCH_AVAILABLE}")
+    logger.info(f"ONNX Runtime Available: {ONNX_AVAILABLE}")
+    if ONNX_AVAILABLE:
+        logger.info(f"ONNX GPU (CUDA) Available: {ONNX_GPU_AVAILABLE}")
     if TORCH_AVAILABLE:
         logger.info(f"CUDA Available: {torch.cuda.is_available()}")
         if torch.cuda.is_available():
