@@ -16,6 +16,13 @@ from fastapi.staticfiles import StaticFiles
 from tone.pipeline import StreamingCTCPipeline
 from tone.project import VERSION
 
+# Import OpenAI compatibility components
+from pydantic import BaseModel
+from fastapi import File, Form, HTTPException, UploadFile
+from typing import Dict, Any
+import tempfile
+from tone.demo.read_audio import read_audio
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
@@ -67,9 +74,170 @@ class SingletonPipeline:
         return cls.pipeline.forward(audio_chunk, state, is_last=is_last)
 
 
+# Original websocket router
 router = APIRouter()
 
+# OpenAI API compatible models
+class Usage(BaseModel):
+    """Token usage information."""
+    
+    input_token_details: Dict[str, int]
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    type: str = "tokens"
 
+
+class TranscriptionResult(BaseModel):
+    """Transcription result with usage info."""
+    
+    text: str
+    usage: Usage
+
+
+class OpenAICompatibleResponse(BaseModel):
+    """OpenAI API compatible response format."""
+    
+    text: str
+    files: list = []
+    json: list[Dict[str, TranscriptionResult]]
+
+
+# OpenAI API compatible router
+openai_router = APIRouter()
+
+
+def estimate_audio_tokens(audio_samples: int, sample_rate: int = 8000) -> int:
+    """Estimate audio tokens based on duration (rough approximation)."""
+    duration_seconds = audio_samples / sample_rate
+    # Rough estimate: ~75 tokens per second (similar to OpenAI's approach)
+    return int(duration_seconds * 75)
+
+
+def estimate_output_tokens(text: str) -> int:
+    """Estimate output tokens based on text length."""
+    # Rough estimate: ~4 characters per token for Russian text
+    return max(1, len(text) // 4)
+
+
+async def process_audio_file_streaming(audio_data: npt.NDArray[np.int32]) -> str:
+    """Process audio file using the streaming pipeline."""
+    # Add padding as required by StreamingCTCPipeline
+    padded_audio = np.pad(audio_data, (StreamingCTCPipeline.PADDING, StreamingCTCPipeline.PADDING))
+    
+    # Process in chunks
+    chunk_size = StreamingCTCPipeline.CHUNK_SIZE
+    state = None
+    all_phrases = []
+    
+    for i in range(0, len(padded_audio), chunk_size):
+        chunk = padded_audio[i:i + chunk_size]
+        
+        # Pad chunk if necessary
+        if len(chunk) < chunk_size:
+            chunk = np.pad(chunk, (0, chunk_size - len(chunk)))
+        
+        # Check if this is the last chunk
+        is_last = (i + chunk_size >= len(padded_audio))
+        
+        output, state = SingletonPipeline.process_chunk(chunk, state, is_last=is_last)
+        all_phrases.extend(output)
+    
+    # Combine all phrases into single text
+    return " ".join(phrase.text for phrase in all_phrases)
+
+
+@openai_router.post("/v1/audio/transcriptions")
+async def create_transcription(
+    file: UploadFile = File(...),
+    model: str = Form("T-One"),  # Accept model param but ignore (we only have one model)
+    language: str = Form(None),      # Accept language param but ignore (Russian only)
+    prompt: str = Form(None),        # Accept prompt param but ignore
+    response_format: str = Form("json"),  # Accept format param
+    temperature: float = Form(0.0),  # Accept temperature param but ignore
+) -> OpenAICompatibleResponse:
+    """
+    OpenAI API compatible transcription endpoint.
+    
+    Transcribes audio file and returns result in OpenAI format.
+    """
+    try:
+        # Read uploaded file
+        file_content = await file.read()
+        
+        # Save to temporary file and process
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as temp_file:
+            temp_file.write(file_content)
+            temp_file_path = temp_file.name
+        
+        try:
+            # Use the existing read_audio function
+            audio_data = read_audio(temp_file_path)
+            
+            # Process audio using streaming pipeline
+            transcribed_text = await process_audio_file_streaming(audio_data)
+            
+            # Calculate token usage estimates
+            audio_tokens = estimate_audio_tokens(len(audio_data))
+            output_tokens = estimate_output_tokens(transcribed_text)
+            total_tokens = audio_tokens + output_tokens
+            
+            # Create usage object
+            usage = Usage(
+                input_token_details={
+                    "audio_tokens": audio_tokens,
+                    "text_tokens": 0
+                },
+                input_tokens=audio_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens
+            )
+            
+            # Create result object
+            result = TranscriptionResult(
+                text=transcribed_text,
+                usage=usage
+            )
+            
+            # Create OpenAI compatible response
+            response = OpenAICompatibleResponse(
+                text=transcribed_text,
+                files=[],
+                json=[{"result": result.dict()}]
+            )
+            
+            return response
+            
+        finally:
+            # Clean up temp file
+            import os
+            if os.path.exists(temp_file_path):
+                os.unlink(temp_file_path)
+                
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
+
+
+@openai_router.get("/v1/models")
+async def list_models():
+    """List available models (OpenAI API compatible)."""
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": "T-One",
+                "object": "model",
+                "created": 1677610602,
+                "owned_by": "voicekit-team",
+                "permission": [],
+                "root": "T-One",
+                "parent": None,
+            }
+        ]
+    }
+
+
+# Original websocket endpoint
 async def get_chunk_stream(ws: WebSocket) -> AsyncIterator[tuple[npt.NDArray[np.int16], bool]]:
     """Get audio chunks from websocket and return them as async iterator."""
     audio_data = bytearray()
@@ -131,7 +299,10 @@ def get_application() -> FastAPI:
 
     app.add_event_handler("startup", lambda: SingletonPipeline.init(settings))
 
+    # Include both original and OpenAI compatible routers
     app.include_router(router, prefix="/api")
+    app.include_router(openai_router)  # OpenAI endpoints at root level
+    
     app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="Main website page")
     return app
 
