@@ -8,14 +8,12 @@ authors = [
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
-    "numpy (>=1.17.3,<3.0.0)",
-    "huggingface-hub (>=0.14.0,<1.0.0)",
-    "onnxruntime (>=1.12.0,<1.20.0) ; python_version >= '3.9' and python_version < '3.10'",
-    "onnxruntime (>=1.12.0,<2.0.0) ; python_version >= '3.10'",
+    "numpy (>=1.17.3,<2.0.0)",  # Fixed upper bound for pyctcdecode compatibility
+    "huggingface-hub (>=0.34.0,<1.0.0)",  # Updated for transformers compatibility
+    # Remove onnxruntime from here - we'll install onnxruntime-gpu separately
     "pyctcdecode (>=0.2.0,<1.0.0)",
     "kenlm (>=0.2.0,<1.0.0)",
 ]
-
 
 [project.optional-dependencies]
 demo = [
@@ -37,6 +35,14 @@ finetune = [
     "cloudpathlib (>=0.16.0,<1.0.0)",
     "torch (>=2.7.0,<3.0.0)",
     "torchaudio (>=2.7.0,<3.0.0)",
+]
+
+# Add new GPU optional dependencies
+gpu = [
+    "torch (>=2.0.0,<3.0.0)",
+    "torchaudio (>=2.0.0,<3.0.0)",
+    "transformers (>=4.30.0,<5.0.0)",
+    "accelerate (>=0.26.0,<1.0.0)",
 ]
 
 [project.scripts]
@@ -76,7 +82,6 @@ extend-ignore = [
     "T201",  # `print` found
     "TRY003",  # Avoid specifying long messages outside the exception class
 ]
-
 
 [[tool.mypy.overrides]]
 module = ["wavio.*", "onnxruntime.*"]
