@@ -4,38 +4,45 @@ CODE = tone
 install:
 	poetry install -E demo
 
+.PHONY: install-gpu
+install-gpu:
+	# Install with CUDA support
+	poetry install -E demo
+	# Install PyTorch with CUDA (adjust version as needed)
+	poetry run pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118
+
+.PHONY: install-cpu
+install-cpu:
+	# Install CPU-only version
+	poetry install -E demo
+	poetry run pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+
+.PHONY: check-gpu
+check-gpu:
+	@echo "Checking GPU availability..."
+	@python -c "import torch; print(f'CUDA available: {torch.cuda.is_available()}'); print(f'CUDA devices: {torch.cuda.device_count()}'); [print(f'GPU {i}: {torch.cuda.get_device_name(i)}') for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else None"
+
 .PHONY: lint
 lint:
 	# check package version
-	poetry run python -c "import tone as a; exit(a.__version__ != \"`poetry version -s`\")"
+	python -c "import tone as a; exit(a.__version__ != \"`poetry version -s`\")"
 	poetry check --lock
 	# python linters
-	poetry run ruff check $(CODE)
-	poetry run ruff format --check $(CODE)
+	ruff check $(CODE)
+	ruff format --check $(CODE)
 
 .PHONY: format
 format:
-	poetry run ruff format $(CODE)
-	poetry run ruff check --fix $(CODE)
+	ruff format $(CODE)
+	ruff check --fix $(CODE)
 
 .PHONY: up_dev
 up_dev:
-	poetry run uvicorn --host 0.0.0.0 --port 8080 tone.demo.website:app --reload
-
-.PHONY: shell
-shell:
-	poetry shell
+	uvicorn --host 0.0.0.0 --port 8080 tone.demo.website:app --reload
 
 .PHONY: up_dev_gpu
 up_dev_gpu:
-	USE_GPU=true poetry run uvicorn --host 0.0.0.0 --port 8080 tone.demo.website:app --reload
+	# Run with GPU settings
+	DEVICE=auto USE_GPU=true uvicorn --host 0.0.0.0 --port 8080 tone.demo.website:app --reload
 
-.PHONY: up_dev_cpu
-up_dev_cpu:
-	USE_GPU=false poetry run uvicorn --host 0.0.0.0 --port 8080 tone.demo.website:app --reload
-
-.PHONY: install_gpu
-install_gpu:
-	poetry remove onnxruntime || true
-	poetry add onnxruntime-gpu python-multipart
-	poetry install -E demo
+.PHONY: up_dev

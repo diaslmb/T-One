@@ -5,10 +5,12 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Dict, Union
+import logging
 
 import numpy as np
 import numpy.typing as npt
+import torch
 from fastapi import APIRouter, FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -19,12 +21,13 @@ from tone.project import VERSION
 # Import OpenAI compatibility components
 from pydantic import BaseModel
 from fastapi import File, Form, HTTPException, UploadFile
-from typing import Dict, Any
 import tempfile
 from tone.demo.read_audio import read_audio
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+logger = logging.getLogger(__name__)
 
 _BYTES_PER_SAMPLE = 2
 
@@ -38,69 +41,17 @@ class Settings:
 
     cors_allow_all: bool = False
     load_from_folder: Path | None = field(default_factory=lambda: os.getenv("LOAD_FROM_FOLDER", None))
-    # GPU settings
+    
+    # GPU-related settings
+    device: str = field(default_factory=lambda: os.getenv("DEVICE", "auto"))
     use_gpu: bool = field(default_factory=lambda: os.getenv("USE_GPU", "true").lower() == "true")
-    gpu_device_id: int = field(default_factory=lambda: int(os.getenv("GPU_DEVICE_ID", "0")))
-    use_tensorrt: bool = field(default_factory=lambda: os.getenv("USE_TENSORRT", "false").lower() == "true")
-
-
-def check_gpu_availability():
-    """Check if GPU is available for ONNX Runtime."""
-    try:
-        import onnxruntime as ort
-        available_providers = ort.get_available_providers()
-        print(f"Available ONNX Runtime providers: {available_providers}")
-        
-        gpu_providers = []
-        if 'TensorrtExecutionProvider' in available_providers:
-            gpu_providers.append('TensorrtExecutionProvider')
-        if 'CUDAExecutionProvider' in available_providers:
-            gpu_providers.append('CUDAExecutionProvider')
-        
-        return gpu_providers
-    except ImportError:
-        print("ONNX Runtime not available")
-        return []
-
-
-def get_execution_providers(settings: Settings):
-    """Get appropriate execution providers based on settings and availability."""
-    providers = ['CPUExecutionProvider']  # Always fallback to CPU
-    
-    if settings.use_gpu:
-        gpu_providers = check_gpu_availability()
-        
-        if settings.use_tensorrt and 'TensorrtExecutionProvider' in gpu_providers:
-            providers.insert(0, (
-                'TensorrtExecutionProvider', {
-                    'device_id': settings.gpu_device_id,
-                    'trt_max_workspace_size': 2147483648,  # 2GB
-                    'trt_fp16_enable': True,
-                }
-            ))
-            print("Using TensorRT execution provider")
-        
-        if 'CUDAExecutionProvider' in gpu_providers:
-            providers.insert(0 if not settings.use_tensorrt else 1, (
-                'CUDAExecutionProvider', {
-                    'device_id': settings.gpu_device_id,
-                    'arena_extend_strategy': 'kNextPowerOfTwo',
-                    'gpu_mem_limit': 2 * 1024 * 1024 * 1024,  # 2GB
-                    'cudnn_conv_algo_search': 'EXHAUSTIVE',
-                    'do_copy_in_default_stream': True,
-                }
-            ))
-            print(f"Using CUDA execution provider on device {settings.gpu_device_id}")
-    
-    print(f"Final execution providers: {[p[0] if isinstance(p, tuple) else p for p in providers]}")
-    return providers
+    decoder_type: str = field(default_factory=lambda: os.getenv("DECODER_TYPE", "beam_search"))
 
 
 class SingletonPipeline:
-    """Singleton object to store a single ASR pipeline."""
+    """Singleton object to store a single ASR pipeline with GPU support."""
 
     pipeline: StreamingCTCPipeline | None = None
-    settings: Settings | None = None
 
     def __new__(cls) -> None:
         """Ensure the class is never created."""
@@ -108,45 +59,56 @@ class SingletonPipeline:
 
     @classmethod
     def init(cls, settings: Settings) -> None:
-        """Initialize singleton object using settings."""
-        cls.settings = settings
+        """Initialize singleton object using settings with GPU support."""
+        from tone.decoder import DecoderType
         
-        # Get execution providers for GPU support
-        execution_providers = get_execution_providers(settings)
-        
-        # Initialize pipeline first
-        if settings.load_from_folder is None:
-            cls.pipeline = StreamingCTCPipeline.from_hugging_face()
+        # Determine device
+        if settings.device == "auto":
+            if torch.cuda.is_available() and settings.use_gpu:
+                device = "cuda"
+                logger.info(f"CUDA available with {torch.cuda.device_count()} GPU(s)")
+                logger.info(f"Using GPU: {torch.cuda.get_device_name()}")
+            else:
+                device = "cpu"
+                logger.info("Using CPU (CUDA not available or GPU disabled)")
         else:
-            cls.pipeline = StreamingCTCPipeline.from_local(settings.load_from_folder)
+            device = settings.device
+            
+        # Check if specified device is available
+        if device.startswith("cuda") and not torch.cuda.is_available():
+            logger.warning(f"CUDA device {device} requested but CUDA not available, falling back to CPU")
+            device = "cpu"
+            settings.use_gpu = False
         
-        # Apply GPU patching if GPU is enabled
-        if settings.use_gpu:
-            print("Applying GPU patches to pipeline...")
-            try:
-                # Import the patching functions
-                from tone.demo.gpu_patch import patch_onnx_sessions_for_gpu, force_gpu_usage_with_model_reload, verify_gpu_usage
-                
-                # Try the primary patching method
-                cls.pipeline = patch_onnx_sessions_for_gpu(cls.pipeline, execution_providers)
-                
-                # Verify GPU usage
-                gpu_status = verify_gpu_usage(cls.pipeline)
-                print(f"GPU verification: {gpu_status}")
-                
-                if not gpu_status.get('gpu_enabled', False):
-                    print("Primary GPU patching failed, trying alternative method...")
-                    cls.pipeline = force_gpu_usage_with_model_reload(cls.pipeline, execution_providers)
-                    gpu_status = verify_gpu_usage(cls.pipeline)
-                    print(f"GPU verification after alternative patching: {gpu_status}")
-                
-            except ImportError:
-                print("GPU patching module not found, GPU optimization skipped")
-            except Exception as e:
-                print(f"GPU patching failed: {e}")
-                print("Pipeline will run on CPU")
+        # Determine decoder type
+        if settings.decoder_type.lower() == "greedy":
+            decoder_type = DecoderType.GREEDY
         else:
-            print("GPU disabled, running on CPU")
+            decoder_type = DecoderType.BEAM_SEARCH
+        
+        # Initialize pipeline
+        try:
+            if settings.load_from_folder is None:
+                cls.pipeline = StreamingCTCPipeline.from_hugging_face(
+                    decoder_type=decoder_type,
+                    device=device,
+                    use_gpu=settings.use_gpu
+                )
+            else:
+                cls.pipeline = StreamingCTCPipeline.from_local(
+                    settings.load_from_folder,
+                    decoder_type=decoder_type,
+                    device=device,
+                    use_gpu=settings.use_gpu
+                )
+            
+            # Log device info
+            device_info = cls.pipeline.get_device_info()
+            logger.info(f"Pipeline initialized with device info: {device_info}")
+            
+        except Exception as e:
+            logger.error(f"Failed to initialize pipeline: {e}")
+            raise
 
     @classmethod
     def process_chunk(
@@ -162,33 +124,22 @@ class SingletonPipeline:
         """
         if cls.pipeline is None:
             raise RuntimeError("Pipeline is not initialized")
-        return cls.pipeline.forward(audio_chunk, state, is_last=is_last)
-
-    @classmethod
-    def get_device_info(cls) -> dict:
-        """Get information about the device being used."""
-        if cls.pipeline is None:
-            return {"status": "Pipeline not initialized"}
         
         try:
-            import onnxruntime as ort
-            
-            info = {
-                "available_providers": ort.get_available_providers(),
-                "gpu_enabled": cls.settings.use_gpu if cls.settings else False,
-                "gpu_device_id": cls.settings.gpu_device_id if cls.settings else None,
-                "tensorrt_enabled": cls.settings.use_tensorrt if cls.settings else False,
-            }
-            
-            # Try to get actual session providers if possible
-            if hasattr(cls.pipeline, '_session'):
-                info["active_providers"] = cls.pipeline._session.get_providers()
-            
-            return info
-        except ImportError:
-            return {"status": "ONNX Runtime not available"}
+            return cls.pipeline.forward(audio_chunk, state, is_last=is_last)
         except Exception as e:
-            return {"status": f"Error getting device info: {e}"}
+            logger.error(f"Error processing audio chunk: {e}")
+            raise
+
+    @classmethod
+    def get_pipeline_info(cls) -> Dict[str, Any]:
+        """Get information about the current pipeline."""
+        if cls.pipeline is None:
+            return {"status": "not_initialized"}
+            
+        info = cls.pipeline.get_device_info()
+        info["status"] = "initialized"
+        return info
 
 
 # Original websocket router
@@ -242,7 +193,7 @@ def estimate_output_tokens(text: str) -> int:
 
 
 async def process_audio_file_streaming(audio_data: npt.NDArray[np.int32]) -> str:
-    """Process audio file using the streaming pipeline."""
+    """Process audio file using the streaming pipeline with GPU acceleration."""
     # Add padding as required by StreamingCTCPipeline
     padded_audio = np.pad(audio_data, (StreamingCTCPipeline.PADDING, StreamingCTCPipeline.PADDING))
     
@@ -251,6 +202,12 @@ async def process_audio_file_streaming(audio_data: npt.NDArray[np.int32]) -> str
     state = None
     all_phrases = []
     
+    logger.debug(f"Processing {len(padded_audio)} audio samples in chunks of {chunk_size}")
+    
+    # Warm up GPU if using CUDA
+    if SingletonPipeline.pipeline and SingletonPipeline.pipeline.device.type == 'cuda':
+        torch.cuda.synchronize()
+        
     for i in range(0, len(padded_audio), chunk_size):
         chunk = padded_audio[i:i + chunk_size]
         
@@ -261,11 +218,22 @@ async def process_audio_file_streaming(audio_data: npt.NDArray[np.int32]) -> str
         # Check if this is the last chunk
         is_last = (i + chunk_size >= len(padded_audio))
         
-        output, state = SingletonPipeline.process_chunk(chunk, state, is_last=is_last)
-        all_phrases.extend(output)
+        try:
+            output, state = SingletonPipeline.process_chunk(chunk, state, is_last=is_last)
+            all_phrases.extend(output)
+        except Exception as e:
+            logger.error(f"Error processing chunk {i//chunk_size}: {e}")
+            raise
+    
+    # Synchronize GPU operations
+    if SingletonPipeline.pipeline and SingletonPipeline.pipeline.device.type == 'cuda':
+        torch.cuda.synchronize()
     
     # Combine all phrases into single text
-    return " ".join(phrase.text for phrase in all_phrases)
+    result_text = " ".join(phrase.text for phrase in all_phrases)
+    logger.debug(f"Transcription completed: {len(result_text)} characters")
+    
+    return result_text
 
 
 @openai_router.post("/v1/audio/transcriptions")
@@ -278,11 +246,13 @@ async def create_transcription(
     temperature: float = Form(0.0),  # Accept temperature param but ignore
 ) -> OpenAICompatibleResponse:
     """
-    OpenAI API compatible transcription endpoint.
+    OpenAI API compatible transcription endpoint with GPU acceleration.
     
     Transcribes audio file and returns result in OpenAI format.
     """
     try:
+        logger.info(f"Processing transcription request for file: {file.filename}")
+        
         # Read uploaded file
         file_content = await file.read()
         
@@ -294,6 +264,7 @@ async def create_transcription(
         try:
             # Use the existing read_audio function
             audio_data = read_audio(temp_file_path)
+            logger.debug(f"Audio loaded: {len(audio_data)} samples")
             
             # Process audio using streaming pipeline
             transcribed_text = await process_audio_file_streaming(audio_data)
@@ -327,21 +298,24 @@ async def create_transcription(
                 json_data=[{"result": result.dict()}]
             )
             
+            logger.info(f"Transcription completed successfully: {len(transcribed_text)} characters")
             return response
             
         finally:
             # Clean up temp file
-            import os
             if os.path.exists(temp_file_path):
                 os.unlink(temp_file_path)
                 
     except Exception as e:
+        logger.error(f"Transcription failed: {e}")
         raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
 
 
 @openai_router.get("/v1/models")
 async def list_models():
     """List available models (OpenAI API compatible)."""
+    pipeline_info = SingletonPipeline.get_pipeline_info()
+    
     return {
         "object": "list",
         "data": [
@@ -353,18 +327,26 @@ async def list_models():
                 "permission": [],
                 "root": "T-One",
                 "parent": None,
+                "device_info": pipeline_info
             }
         ]
     }
 
 
-@openai_router.get("/v1/device-info")
-async def get_device_info():
-    """Get information about the device and execution providers being used."""
-    return SingletonPipeline.get_device_info()
+@router.get("/health")
+async def health_check():
+    """Health check endpoint with GPU status."""
+    pipeline_info = SingletonPipeline.get_pipeline_info()
+    
+    return {
+        "status": "healthy",
+        "pipeline": pipeline_info,
+        "cuda_available": torch.cuda.is_available(),
+        "cuda_device_count": torch.cuda.device_count() if torch.cuda.is_available() else 0
+    }
 
 
-# Original websocket endpoint
+# Original websocket endpoint with improved error handling
 async def get_chunk_stream(ws: WebSocket) -> AsyncIterator[tuple[npt.NDArray[np.int16], bool]]:
     """Get audio chunks from websocket and return them as async iterator."""
     audio_data = bytearray()
@@ -374,7 +356,13 @@ async def get_chunk_stream(ws: WebSocket) -> AsyncIterator[tuple[npt.NDArray[np.
     is_last = False
     while True:
         await ws.send_json({"event": "ready"})
-        recv_bytes = await ws.receive_bytes()
+        
+        try:
+            recv_bytes = await ws.receive_bytes()
+        except Exception as e:
+            logger.error(f"Error receiving websocket bytes: {e}")
+            break
+            
         if len(recv_bytes) == 0:  # Last chunk of audio
             is_last = True
             audio_data.extend(np.zeros((StreamingCTCPipeline.PADDING,), dtype=np.int16).tobytes())
@@ -394,27 +382,71 @@ async def get_chunk_stream(ws: WebSocket) -> AsyncIterator[tuple[npt.NDArray[np.
 
 @router.websocket("/ws")
 async def websocket_stt(ws: WebSocket) -> None:
-    """Websocket endpoint for streaming audio processing."""
+    """Websocket endpoint for streaming audio processing with GPU acceleration."""
     await ws.accept()
+    logger.info("WebSocket connection established")
+    
     try:
         state: StreamingCTCPipeline.StateType | None = None
+        chunk_count = 0
+        
         async for audio_chunk, is_last in get_chunk_stream(ws):
-            output, state = SingletonPipeline.process_chunk(audio_chunk.astype(np.int32), state, is_last=is_last)
-            for phrase in output:
-                await ws.send_json(
-                    {
-                        "event": "transcript",
-                        "phrase": {"text": phrase.text, "start_time": phrase.start_time, "end_time": phrase.end_time},
-                    },
+            chunk_count += 1
+            
+            try:
+                output, state = SingletonPipeline.process_chunk(
+                    audio_chunk.astype(np.int32), 
+                    state, 
+                    is_last=is_last
                 )
+                
+                for phrase in output:
+                    await ws.send_json(
+                        {
+                            "event": "transcript",
+                            "phrase": {
+                                "text": phrase.text, 
+                                "start_time": phrase.start_time, 
+                                "end_time": phrase.end_time
+                            },
+                        }
+                    )
+                    
+            except Exception as e:
+                logger.error(f"Error processing chunk {chunk_count}: {e}")
+                await ws.send_json({
+                    "event": "error",
+                    "message": f"Processing error: {str(e)}"
+                })
+                break
+                
+        logger.info(f"WebSocket processing completed after {chunk_count} chunks")
+        
     except WebSocketDisconnect:
-        pass
+        logger.info("WebSocket disconnected by client")
+    except Exception as e:
+        logger.error(f"WebSocket error: {e}")
+    finally:
+        logger.info("WebSocket connection closed")
 
 
 def get_application() -> FastAPI:
-    """Build and return FastAPI application."""
-    app = FastAPI(title="T-one Streaming ASR", version=VERSION, docs_url=None, redoc_url=None)
+    """Build and return FastAPI application with GPU support."""
+    # Setup logging
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    )
+    
+    app = FastAPI(
+        title="T-one Streaming ASR (GPU-enabled)", 
+        version=VERSION, 
+        docs_url=None, 
+        redoc_url=None
+    )
+    
     settings = Settings()
+    
     if settings.cors_allow_all:
         app.add_middleware(
             CORSMiddleware,
@@ -424,6 +456,14 @@ def get_application() -> FastAPI:
             allow_headers=["*"],
         )
 
+    # Log startup configuration
+    logger.info(f"Starting application with settings:")
+    logger.info(f"  - Device: {settings.device}")
+    logger.info(f"  - Use GPU: {settings.use_gpu}")
+    logger.info(f"  - Decoder type: {settings.decoder_type}")
+    logger.info(f"  - Load from folder: {settings.load_from_folder}")
+
+    # Initialize pipeline on startup
     app.add_event_handler("startup", lambda: SingletonPipeline.init(settings))
 
     # Include both original and OpenAI compatible routers
@@ -431,6 +471,7 @@ def get_application() -> FastAPI:
     app.include_router(openai_router)  # OpenAI endpoints at root level
     
     app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="Main website page")
+    
     return app
 
 
