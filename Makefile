@@ -38,11 +38,18 @@ format:
 
 .PHONY: up_dev
 up_dev:
-	uvicorn --host 0.0.0.0 --port 8080 tone.demo.website:app --reload
+	poetry run uvicorn --host 0.0.0.0 --port 8080 tone.demo.website:app --reload
 
 .PHONY: up_dev_gpu
 up_dev_gpu:
 	# Run with GPU settings
-	DEVICE=auto USE_GPU=true uvicorn --host 0.0.0.0 --port 8080 tone.demo.website:app --reload
+	DEVICE=auto USE_GPU=true poetry run uvicorn --host 0.0.0.0 --port 8080 tone.demo.website:app --reload
 
-.PHONY: up_dev
+.PHONY: up_prod
+up_prod:
+	poetry run uvicorn --host 0.0.0.0 --port 8080 tone.demo.website:app
+
+.PHONY: up_prod_gpu
+up_prod_gpu:
+	# Run in production with GPU settings
+	DEVICE=auto USE_GPU=true poetry run uvicorn --host 0.0.0.0 --port 8080 tone.demo.website:app
